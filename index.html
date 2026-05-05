@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#0d2145">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Jurisprudencia">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>Jurisprudencia · Del Río Miera</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Georgia,serif;background:#f0ece3;height:100dvh;overflow:hidden}
+::-webkit-scrollbar{width:5px}::-webkit-scrollbar-thumb{background:#c8c2b0;border-radius:3px}
+input,textarea,select,button{font-family:inherit}
+@keyframes pulse{0%,80%,100%{transform:scale(0);opacity:.5}40%{transform:scale(1);opacity:1}}
+@keyframes spin{to{transform:rotate(360deg)}}
+.modal-bg{position:fixed;inset:0;background:#0006;z-index:200;display:flex;align-items:center;justify-content:center;padding:16px}
+.modal{background:#faf9f5;border-radius:14px;padding:24px;width:100%;max-width:500px;max-height:90vh;overflow-y:auto;box-shadow:0 16px 48px #0004}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+/* ── IndexedDB ── */
+function openDB(){
+  return new Promise((res,rej)=>{
+    const req=indexedDB.open('juridica_v2',1);
+    req.onupgradeneeded=e=>{
+      const db=e.target.result;
+      if(!db.objectStoreNames.contains('sentencias'))
+        db.createObjectStore('sentencias',{keyPath:'id'});
+    };
+    req.onsuccess=e=>res(e.target.result);
+    req.onerror=()=>rej(req.error);
+  });
+}
+async function idbGetAll(){ const db=await openDB(); return new Promise((res,rej)=>{ const r=db.transaction('sentencias','readonly').objectStore('sentencias').getAll(); r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); }); }
+async function idbPut(item){ const db=await openDB(); return new Promise((res,rej)=>{ const r=db.transaction('sentencias','readwrite').objectStore('sentencias').put(item); r.onsuccess=()=>res(); r.onerror=()=>rej(r.error); }); }
+async function idbDelete(id){ const db=await openDB(); return new Promise((res,rej)=>{ const r=db.transaction('sentencias','readwrite').objectStore('sentencias').delete(id); r.onsuccess=()=>res(); r.onerror=()=>rej(r.error); }); }
+
+const LS={
+  get:(k,d)=>{try{const v=localStorage.getItem(k);return v?JSON.parse(v):d;}catch{return d;}},
+  set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch{}}
+};
+function fileToB64(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f);});}
+
+async function callClaude(system,messages){
+  const apiKey=localStorage.getItem('anthropic_key');
+  if(!apiKey) throw new Error('NO_KEY');
+  const res=await fetch('https://api.anthropic.com/v1/messages',{
+    method:'POST',
+    headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+    body:JSON.stringify({model:'claude-sonnet-4-6',max_tokens:1500,system,messages})
+  });
+  const d=await res.json();
+  if(d.error) throw new Error(d.error.message||JSON.stringify(d.error));
+  return d.content.filter(b=>b.type==='text').map(b=>b.text).join('\n');
+}
+
+const DEFAULT_MATERIAS=[
+  {id:'m1',nombre:'Disciplina Urbanística',color:'#c9451a'},
+  {id:'m2',nombre:'Planeamiento',color:'#1a3a6e'},
+  {id:'m3',nombre:'Responsabilidad Patrimonial',color:'#1a6e3a'},
+  {id:'m4',nombre:'Expropiación Forzosa',color:'#6e4a1a'},
+];
+const COLORS=['#1a3a6e','#c9451a','#1a6e3a','#6e4a1a','#6e1a5a','#1a5a6e','#4a6e1a'];
+
+const EXTRACT_PROMPT=`Analiza esta sentencia y devuelve ÚNICAMENTE un objeto JSON con esta estructura exacta (sin texto adicional, sin markdown):
+{
+  "tribunal": "nombre del tribunal",
+  "fecha": "DD/MM/AAAA",
+  "numero": "número de sentencia",
+  "partes": "demandante vs demandado (breve)",
+  "objeto": "objeto del litigio en 2-3 líneas",
+  "ratio": "argumentos jurídicos clave que sustentan el fallo, con fundamentos jurídicos (FJ) concretos, en 4-6 líneas",
+  "fallo": "parte dispositiva resumida en 1-2 líneas",
+  "doctrina": "normas y jurisprudencia citadas, separadas por punto y coma",
+  "palabrasClave": "5-8 palabras clave separadas por coma"
+}`;
+
+const SYSTEM_CONSULTA=`Eres un asistente jurídico del despacho Del Río Miera Abogados (Santander, Cantabria).
+Dispones de una base de datos de sentencias ya indexadas. Cada sentencia contiene: tribunal, fecha, número, partes, objeto, ratio decidendi, fallo, doctrina y palabras clave.
+Cuando respondas, cita siempre el número de sentencia y el tribunal. Responde en español de forma precisa y estructurada.`;
+
+/* ── components ── */
+function Spinner({size=7,color='#c9aa71'}){
+  return <span style={{display:'inline-flex',gap:4,alignItems:'center'}}>
+    {[0,1,2].map(i=><span key={i} style={{width:size,height:size,borderRadius:'50%',background:color,animation:'pulse 1.2s infinite',animationDelay:`${i*.2}s`,display:'inline-block'}}/>)}
+  </span>;
+}
+
+function MsgBubble({role,content,loading}){
+  return <div style={{display:'flex',flexDirection:'column',alignItems:role==='user'?'flex-end':'flex-start',marginBottom:14}}>
+    <div style={{maxWidth:'85%',padding:'10px 15px',borderRadius:role==='user'?'18px 18px 4px 18px':'18px 18px 18px 4px',background:role==='user'?'linear-gradient(135deg,#0d2145,#1a3a6e)':'#eee9df',color:role==='user'?'#fff':'#1a1a1a',fontSize:13.5,lineHeight:1.65,whiteSpace:'pre-wrap'}}>
+      {loading?<Spinner/>:content}
+    </div>
+  </div>;
+}
+
+function ChatInput({value,onChange,onSend,loading,placeholder}){
+  return <div style={{display:'flex',gap:8,padding:'12px 14px',borderTop:'1px solid #e0dbd0',background:'#faf9f5',flexShrink:0}}>
+    <textarea value={value} onChange={e=>onChange(e.target.value)}
+      onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();onSend();}}}
+      placeholder={placeholder} disabled={loading} rows={2}
+      style={{flex:1,padding:'9px 14px',borderRadius:12,border:'1.5px solid #d4cfc5',fontSize:13,background:'#fff',outline:'none',resize:'none',lineHeight:1.5}}/>
+    <button onClick={onSend} disabled={loading||!value.trim()}
+      style={{padding:'9px 18px',borderRadius:12,background:loading||!value.trim()?'#ccc':'linear-gradient(135deg,#0d2145,#2952a3)',color:'#fff',border:'none',cursor:'pointer',fontSize:13,fontWeight:600,alignSelf:'flex-end'}}>
+      Enviar
+    </button>
+  </div>;
+}
+
+/* ── API key setup ── */
+function ApiKeySetup({onSave}){
+  const [key,setKey]=useState('');
+  return <div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',height:'100%',padding:32}}>
+    <div style={{maxWidth:400,width:'100%',background:'#fff',borderRadius:16,padding:28,boxShadow:'0 4px 24px #0001',border:'1px solid #e8e3d8'}}>
+      <div style={{textAlign:'center',marginBottom:20}}>
+        <div style={{fontSize:40,marginBottom:8}}>🔑</div>
+        <h2 style={{fontSize:16,color:'#0d2145',margin:'0 0 8px'}}>Clave API de Anthropic</h2>
+        <p style={{fontSize:12,color:'#888',lineHeight:1.6}}>Necesaria para que la IA analice las sentencias. Se guarda solo en este dispositivo.</p>
+      </div>
+      <input value={key} onChange={e=>setKey(e.target.value)} placeholder="sk-ant-..." type="password"
+        style={{width:'100%',padding:'10px 14px',borderRadius:8,border:'1.5px solid #d4cfc5',fontSize:13,marginBottom:8}}/>
+      <p style={{fontSize:11,color:'#aaa',marginBottom:16,lineHeight:1.5}}>
+        Consíguela en <strong>console.anthropic.com</strong> → API Keys → Create Key
+      </p>
+      <button onClick={()=>{if(key.trim().startsWith('sk-ant')){localStorage.setItem('anthropic_key',key.trim());onSave();}else{alert('La clave debe empezar por sk-ant-...');}}}
+        style={{width:'100%',padding:'11px',borderRadius:8,background:'linear-gradient(135deg,#0d2145,#2952a3)',color:'#fff',border:'none',cursor:'pointer',fontSize:14,fontWeight:700}}>
+        Guardar y continuar
+      </button>
+    </div>
+  </div>;
+}
+
+/* ── indexing modal ── */
+function ModalIndexar({materias,onClose,onDone}){
+  const [materiaId,setMateriaId]=useState(materias[0]?.id||'');
+  const [archivos,setArchivos]=useState([]);
+  const [fase,setFase]=useState('seleccion'); // seleccion | procesando | listo
+  const [progreso,setProgreso]=useState({actual:0,total:0,nombre:''});
+  const [errores,setErrores]=useState([]);
+  const dragC=useRef(0);
+  const [drag,setDrag]=useState(false);
+
+  function addFiles(files){
+    const pdfs=[...files].filter(f=>f.name.toLowerCase().endsWith('.pdf'));
+    setArchivos(prev=>{
+      const nombres=new Set(prev.map(a=>a.name));
+      return [...prev,...pdfs.filter(f=>!nombres.has(f.name))];
+    });
+  }
+  function onDE(e){e.preventDefault();e.stopPropagation();dragC.current++;setDrag(true);}
+  function onDL(e){e.preventDefault();e.stopPropagation();dragC.current--;if(dragC.current<=0){dragC.current=0;setDrag(false);}}
+  function onDO(e){e.preventDefault();e.stopPropagation();}
+  function onDrop(e){e.preventDefault();e.stopPropagation();dragC.current=0;setDrag(false);addFiles(e.dataTransfer.files);}
+
+  async function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+
+  async function extraerConRetry(f, base64, intentos=3){
+    for(let t=0;t<intentos;t++){
+      try{
+        const res=await callClaude('Eres un extractor de información jurídica. Responde SOLO con JSON válido, sin markdown ni texto adicional.',[{
+          role:'user',
+          content:[
+            {type:'document',source:{type:'base64',media_type:'application/pdf',data:base64},title:f.name},
+            {type:'text',text:EXTRACT_PROMPT}
+          ]
+        }]);
+        const clean=res.replace(/```json|```/g,'').trim();
+        return JSON.parse(clean);
+      }catch(e){
+        if(e.message.includes('rate_limit') && t<intentos-1){
+          setProgreso(p=>({...p,nombre:`Esperando límite API… (${f.name})`}));
+          await sleep(15000); // wait 15s before retry
+        } else {
+          throw e;
+        }
+      }
+    }
+  }
+
+  async function procesar(){
+    if(!archivos.length) return;
+    setFase('procesando');
+    const guardadas=[];
+    const errs=[];
+    for(let i=0;i<archivos.length;i++){
+      const f=archivos[i];
+      setProgreso({actual:i+1,total:archivos.length,nombre:f.name});
+      try{
+        const base64=await fileToB64(f);
+        let ficha={};
+        try{
+          ficha=await extraerConRetry(f, base64);
+        }catch(e){
+          ficha={tribunal:'No extraído',fecha:'',numero:f.name,partes:'',objeto:'Error al extraer: '+e.message,ratio:'',fallo:'',doctrina:'',palabrasClave:''};
+        }
+        const item={
+          id:Date.now()+'_'+i+'_'+Math.random(),
+          nombre:f.name.replace(/\.pdf$/i,''),
+          materiaId,
+          fecha:new Date().toISOString(),
+          ficha,
+          base64,
+          size:f.size
+        };
+        await idbPut(item);
+        guardadas.push(item);
+        // Pause between documents to avoid rate limit (6s)
+        if(i<archivos.length-1) await sleep(6000);
+      }catch(e){
+        errs.push({nombre:f.name,error:e.message});
+      }
+    }
+    setErrores(errs);
+    setFase('listo');
+    onDone(guardadas);
+  }
+
+  const materia=materias.find(m=>m.id===materiaId);
+
+  return <div className="modal-bg" onDragEnter={onDE} onDragLeave={onDL} onDragOver={onDO} onDrop={onDrop}>
+    <div className="modal" style={{maxWidth:520,position:'relative'}}>
+      {drag&&<div style={{position:'absolute',inset:0,background:'#1a3a6eee',borderRadius:14,zIndex:10,display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',pointerEvents:'none'}}>
+        <span style={{fontSize:48}}>📂</span>
+        <span style={{color:'#fff',fontSize:16,fontWeight:700,marginTop:8}}>Suelta los PDFs aquí</span>
+      </div>}
+
+      {fase==='seleccion'&&<>
+        <h3 style={{fontSize:16,color:'#0d2145',marginBottom:4}}>📥 Añadir sentencias a la base de datos</h3>
+        <p style={{fontSize:12,color:'#888',marginBottom:16}}>La IA leerá cada PDF y extraerá automáticamente el tribunal, ratio decidendi, fallo y doctrina para indexarlos.</p>
+
+        <label style={lbl}>Materia</label>
+        <select value={materiaId} onChange={e=>setMateriaId(e.target.value)} style={inp}>
+          {materias.map(m=><option key={m.id} value={m.id}>{m.nombre}</option>)}
+        </select>
+
+        <label style={lbl}>Archivos PDF</label>
+        <div style={{border:`2px dashed ${drag?'#1a3a6e':'#c8c2b0'}`,borderRadius:10,padding:'28px 20px',textAlign:'center',marginBottom:12,background:'#faf9f5',cursor:'pointer'}}
+          onClick={()=>document.getElementById('pdf-input').click()}>
+          <div style={{fontSize:36,marginBottom:8}}>📂</div>
+          <p style={{fontSize:14,fontWeight:700,color:'#555',margin:'0 0 4px'}}>Arrastra los PDFs aquí</p>
+          <p style={{fontSize:12,color:'#aaa',margin:'0 0 12px'}}>o pulsa para seleccionar varios archivos</p>
+          <span style={{padding:'8px 20px',borderRadius:20,background:'#1a3a6e',color:'#fff',fontSize:12,fontWeight:700}}>Seleccionar archivos</span>
+          <input id="pdf-input" type="file" accept=".pdf" multiple style={{display:'none'}} onChange={e=>addFiles(e.target.files)}/>
+        </div>
+
+        {archivos.length>0&&<div style={{background:'#f0f7f0',borderRadius:8,padding:'10px 12px',marginBottom:14}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6}}>
+            <span style={{fontSize:12,fontWeight:700,color:'#1a6e3a'}}>✓ {archivos.length} archivo{archivos.length>1?'s':''} listos</span>
+            <button onClick={()=>setArchivos([])} style={{fontSize:11,color:'#888',background:'none',border:'none',cursor:'pointer'}}>Limpiar</button>
+          </div>
+          <div style={{maxHeight:120,overflowY:'auto'}}>
+            {archivos.map((f,i)=><div key={i} style={{fontSize:11,color:'#555',padding:'2px 0',display:'flex',justifyContent:'space-between'}}>
+              <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',flex:1}}>📄 {f.name}</span>
+              <span style={{color:'#aaa',flexShrink:0,marginLeft:8}}>{(f.size/1024).toFixed(0)}KB</span>
+            </div>)}
+          </div>
+        </div>}
+
+        {materia&&<p style={{fontSize:11,color:'#888',marginBottom:14,textAlign:'center'}}>
+          Se indexarán en: <strong style={{color:materia.color}}>{materia.nombre}</strong>
+        </p>}
+
+        <div style={{display:'flex',gap:10,justifyContent:'flex-end'}}>
+          <button onClick={onClose} style={btnSec}>Cancelar</button>
+          <button onClick={procesar} disabled={!archivos.length} style={btnPri}>
+            🔍 Indexar {archivos.length>0?archivos.length+' sentencia'+(archivos.length>1?'s':''):'sentencias'}
+          </button>
+        </div>
+      </>}
+
+      {fase==='procesando'&&<div style={{textAlign:'center',padding:'20px 0'}}>
+        <div style={{fontSize:40,marginBottom:16}}>⚙️</div>
+        <h3 style={{fontSize:15,color:'#0d2145',marginBottom:8}}>Indexando sentencias…</h3>
+        <p style={{fontSize:13,color:'#555',marginBottom:4}}>
+          {progreso.nombre.includes('Esperando') ? '⏳' : '📄'} <strong>{progreso.nombre}</strong>
+        </p>
+        <p style={{fontSize:11,color:'#aaa',marginBottom:16}}>
+          {progreso.nombre.includes('Esperando') ? 'Límite de API alcanzado, esperando 15 segundos…' : `PDF ${progreso.actual} de ${progreso.total} — aprox. ${Math.round((progreso.total-progreso.actual)*7/60)} min restantes`}
+        </p>
+        <div style={{background:'#e0dbd0',borderRadius:6,height:10,overflow:'hidden',marginBottom:8}}>
+          <div style={{height:'100%',background:'linear-gradient(90deg,#0d2145,#2952a3)',borderRadius:6,width:`${progreso.total?Math.round(progreso.actual/progreso.total*100):0}%`,transition:'width .4s'}}/>
+        </div>
+        <p style={{fontSize:12,color:'#888'}}>{progreso.actual} de {progreso.total}</p>
+      </div>}
+
+      {fase==='listo'&&<div style={{textAlign:'center',padding:'20px 0'}}>
+        <div style={{fontSize:40,marginBottom:12}}>✅</div>
+        <h3 style={{fontSize:15,color:'#1a6e3a',marginBottom:8}}>Indexación completada</h3>
+        <p style={{fontSize:13,color:'#555',marginBottom:errores.length?12:20}}>
+          {progreso.total - errores.length} sentencia{progreso.total-errores.length!==1?'s':''} indexada{progreso.total-errores.length!==1?'s':''} correctamente.
+        </p>
+        {errores.length>0&&<div style={{background:'#fff3cd',borderRadius:8,padding:'10px 14px',marginBottom:16,textAlign:'left'}}>
+          <p style={{fontSize:12,fontWeight:700,color:'#856404',marginBottom:6}}>⚠️ {errores.length} error{errores.length>1?'es':''}:</p>
+          {errores.map((e,i)=><p key={i} style={{fontSize:11,color:'#856404',margin:'2px 0'}}>• {e.nombre}: {e.error}</p>)}
+        </div>}
+        <button onClick={onClose} style={{...btnPri,width:'100%'}}>Cerrar</button>
+      </div>}
+    </div>
+  </div>;
+}
+
+/* ── materia modal ── */
+function ModalMaterias({materias,onClose,onChange}){
+  const [lista,setLista]=useState(materias);
+  const [nueva,setNueva]=useState('');
+  const [color,setColor]=useState(COLORS[materias.length%COLORS.length]);
+  function add(){if(!nueva.trim())return;const m={id:'m'+Date.now(),nombre:nueva.trim(),color};const l=[...lista,m];setLista(l);onChange(l);setNueva('');setColor(COLORS[l.length%COLORS.length]);}
+  function del(id){const l=lista.filter(m=>m.id!==id);setLista(l);onChange(l);}
+  return <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&onClose()}>
+    <div className="modal">
+      <h3 style={{fontSize:16,color:'#0d2145',marginBottom:16}}>🏷️ Gestionar materias</h3>
+      <div style={{marginBottom:16}}>
+        {lista.map(m=><div key={m.id} style={{display:'flex',alignItems:'center',gap:10,padding:'8px 10px',borderRadius:8,background:'#f4f2ec',marginBottom:6}}>
+          <span style={{width:12,height:12,borderRadius:'50%',background:m.color,flexShrink:0}}/>
+          <span style={{flex:1,fontSize:13}}>{m.nombre}</span>
+          {lista.length>1&&<button onClick={()=>del(m.id)} style={{background:'none',border:'none',cursor:'pointer',color:'#ccc',fontSize:18,lineHeight:1}}>×</button>}
+        </div>)}
+      </div>
+      <label style={lbl}>Nueva materia</label>
+      <div style={{display:'flex',gap:8,marginBottom:16}}>
+        <input value={nueva} onChange={e=>setNueva(e.target.value)} onKeyDown={e=>e.key==='Enter'&&add()} placeholder="Nombre" style={{...inp,marginBottom:0,flex:1}}/>
+        <input type="color" value={color} onChange={e=>setColor(e.target.value)} style={{width:42,height:42,border:'1.5px solid #d4cfc5',borderRadius:8,cursor:'pointer',padding:2}}/>
+        <button onClick={add} style={btnPri}>Añadir</button>
+      </div>
+      <button onClick={onClose} style={{...btnPri,width:'100%'}}>Cerrar</button>
+    </div>
+  </div>;
+}
+
+/* ── ficha sentencia ── */
+function FichaSentencia({s,materia,onClose,onDelete}){
+  const f=s.ficha||{};
+  const campo=(label,valor)=>valor?<div style={{marginBottom:12}}>
+    <p style={{fontSize:10,fontWeight:700,color:materia?.color||'#1a3a6e',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:3}}>{label}</p>
+    <p style={{fontSize:13,color:'#2a2a2a',lineHeight:1.6}}>{valor}</p>
+  </div>:null;
+  return <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&onClose()}>
+    <div className="modal" style={{maxWidth:560}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:16}}>
+        <div>
+          <h3 style={{fontSize:15,color:'#0d2145',margin:'0 0 4px'}}>{s.nombre}</h3>
+          {materia&&<span style={{fontSize:11,color:materia.color,fontWeight:600}}>{materia.nombre}</span>}
+        </div>
+        <button onClick={onClose} style={{background:'none',border:'none',cursor:'pointer',color:'#aaa',fontSize:22,lineHeight:1}}>×</button>
+      </div>
+      {s.ficha ? <>
+        {campo('Tribunal',f.tribunal)} {campo('Fecha',f.fecha)} {campo('Número',f.numero)}
+        {campo('Partes',f.partes)} {campo('Objeto del litigio',f.objeto)}
+        {campo('Ratio decidendi',f.ratio)} {campo('Fallo',f.fallo)}
+        {campo('Doctrina y normas',f.doctrina)} {campo('Palabras clave',f.palabrasClave)}
+      </> : <p style={{color:'#aaa',fontSize:13,textAlign:'center',padding:20}}>Esta sentencia aún no ha sido indexada.</p>}
+      <div style={{display:'flex',gap:10,justifyContent:'flex-end',marginTop:8,paddingTop:12,borderTop:'1px solid #e8e3d8'}}>
+        <button onClick={()=>{if(confirm('¿Eliminar esta sentencia?')){onDelete(s.id);onClose();}}} style={{...btnSec,color:'#c9451a',borderColor:'#c9451a'}}>🗑️ Eliminar</button>
+        <button onClick={onClose} style={btnPri}>Cerrar</button>
+      </div>
+    </div>
+  </div>;
+}
+
+/* ── tabs ── */
+function buildContext(sentencias){
+  return sentencias.map((s,i)=>{
+    const f=s.ficha||{};
+    return `[${i+1}] ${s.nombre}
+Tribunal: ${f.tribunal||'N/A'} | Fecha: ${f.fecha||'N/A'} | Nº: ${f.numero||s.nombre}
+Partes: ${f.partes||'N/A'}
+Objeto: ${f.objeto||'N/A'}
+Ratio decidendi: ${f.ratio||'N/A'}
+Fallo: ${f.fallo||'N/A'}
+Doctrina: ${f.doctrina||'N/A'}
+Palabras clave: ${f.palabrasClave||'N/A'}`;
+  }).join('\n\n---\n\n');
+}
+
+function TabConsulta({sentencias}){
+  const [msgs,setMsgs]=useState([{role:'assistant',content:'Base de datos cargada con '+sentencias.length+' sentencias. Puedes preguntarme sobre cualquiera de ellas — buscaré en toda la base de datos simultáneamente.'}]);
+  const [input,setInput]=useState('');
+  const [loading,setLoading]=useState(false);
+  const endRef=useRef(null);
+  useEffect(()=>{endRef.current?.scrollIntoView({behavior:'smooth'});},[msgs,loading]);
+  useEffect(()=>{
+    setMsgs([{role:'assistant',content:'Base de datos cargada con '+sentencias.length+' sentencias indexadas. Puedes preguntarme sobre cualquiera de ellas.'}]);
+  },[sentencias.length]);
+
+  async function send(){
+    if(!input.trim()||loading) return;
+    const q=input.trim();setInput('');
+    setMsgs(p=>[...p,{role:'user',content:q}]);setLoading(true);
+    try{
+      const contexto=buildContext(sentencias);
+      const system=SYSTEM_CONSULTA+'\n\nBASE DE DATOS DE SENTENCIAS:\n\n'+contexto;
+      const prev=msgs.slice(-6).map(m=>({role:m.role,content:m.content}));
+      const text=await callClaude(system,[...prev,{role:'user',content:q}]);
+      setMsgs(p=>[...p,{role:'assistant',content:text}]);
+    }catch(e){setMsgs(p=>[...p,{role:'assistant',content:'Error: '+e.message}]);}
+    setLoading(false);
+  }
+  if(!sentencias.length) return <div style={{display:'flex',alignItems:'center',justifyContent:'center',height:'100%',flexDirection:'column',gap:12,color:'#aaa',padding:32,textAlign:'center'}}>
+    <span style={{fontSize:36}}>📭</span>
+    <p style={{fontSize:14}}>No hay sentencias indexadas aún.</p>
+    <p style={{fontSize:12}}>Pulsa "Añadir sentencias" para empezar.</p>
+  </div>;
+  return <div style={{display:'flex',flexDirection:'column',height:'100%'}}>
+    <div style={{flex:1,overflowY:'auto',padding:16}}>
+      {msgs.map((m,i)=><MsgBubble key={i} role={m.role} content={m.content}/>)}
+      {loading&&<MsgBubble role="assistant" loading/>}
+      <div ref={endRef}/>
+    </div>
+    <ChatInput value={input} onChange={setInput} onSend={send} loading={loading} placeholder="Busca en toda la base de datos. Ej: ¿en qué sentencias se aprecia caducidad?"/>
+  </div>;
+}
+
+function TabCaso({sentencias}){
+  const [caso,setCaso]=useState('');
+  const [resultado,setResultado]=useState('');
+  const [loading,setLoading]=useState(false);
+  async function analizar(){
+    if(!caso.trim()||!sentencias.length) return;
+    setLoading(true);setResultado('');
+    try{
+      const contexto=buildContext(sentencias);
+      const system=SYSTEM_CONSULTA+'\n\nBASE DE DATOS:\n\n'+contexto;
+      const prompt=`CASO DEL CLIENTE:\n${caso}\n\nBusca en la base de datos sentencias con argumentos, doctrinas o precedentes aplicables a este caso. Para cada sentencia relevante indica: número, tribunal, cómo aplica al caso y qué argumento concreto es útil. Concluye con una valoración de posibilidades de éxito.`;
+      const text=await callClaude(system,[{role:'user',content:prompt}]);
+      setResultado(text);
+    }catch(e){setResultado('Error: '+e.message);}
+    setLoading(false);
+  }
+  if(!sentencias.length) return <div style={{display:'flex',alignItems:'center',justifyContent:'center',height:'100%',color:'#aaa',fontSize:13,padding:32,textAlign:'center'}}>Añade sentencias para usar esta función.</div>;
+  return <div style={{overflowY:'auto',padding:16}}>
+    <p style={{fontSize:12,color:'#777',marginBottom:10}}>Expón los hechos del caso. La IA buscará precedentes aplicables en toda la base de datos.</p>
+    <textarea value={caso} onChange={e=>setCaso(e.target.value)} rows={5} placeholder="Ej: Cliente sancionado por obras en suelo rústico sin licencia. La resolución no motiva la elección de sanción dentro de la horquilla legal…"
+      style={{width:'100%',padding:'10px 14px',borderRadius:8,border:'1.5px solid #d4cfc5',fontSize:13,lineHeight:1.6,resize:'vertical',marginBottom:12}}/>
+    <button onClick={analizar} disabled={loading||!caso.trim()} style={{...btnPri,marginBottom:16}}>
+      {loading?<><Spinner size={6} color="#fff"/> Analizando…</>:'🔍 Buscar precedentes en toda la base de datos'}
+    </button>
+    {loading&&<div style={{textAlign:'center',padding:20}}><Spinner color="#1a3a6e"/></div>}
+    {resultado&&<pre style={{fontSize:13,lineHeight:1.75,whiteSpace:'pre-wrap',fontFamily:'inherit',color:'#1a1a1a',background:'#f0ece3',borderRadius:10,padding:16}}>{resultado}</pre>}
+  </div>;
+}
+
+function TabComparar({sentencias}){
+  const [sel,setSel]=useState(new Set());
+  const [criterio,setCriterio]=useState('');
+  const [resultado,setResultado]=useState('');
+  const [loading,setLoading]=useState(false);
+  function toggle(id){setSel(p=>{const s=new Set(p);s.has(id)?s.delete(id):s.add(id);return s;});}
+  const selArr=sentencias.filter(s=>sel.has(s.id));
+  async function comparar(){
+    if(selArr.length<2) return;
+    setLoading(true);setResultado('');
+    try{
+      const contexto=buildContext(selArr);
+      const system=SYSTEM_CONSULTA+'\n\nSENTENCIAS A COMPARAR:\n\n'+contexto;
+      const prompt=criterio.trim()?`Compara estas ${selArr.length} sentencias en cuanto a: ${criterio}. Estructura la comparación claramente.`:`Compara estas ${selArr.length} sentencias: (1) objeto y materia, (2) argumentos principales, (3) fallo, (4) doctrina aplicada, (5) convergencias y divergencias.`;
+      const text=await callClaude(system,[{role:'user',content:prompt}]);
+      setResultado(text);
+    }catch(e){setResultado('Error: '+e.message);}
+    setLoading(false);
+  }
+  if(!sentencias.length) return <div style={{display:'flex',alignItems:'center',justifyContent:'center',height:'100%',color:'#aaa',fontSize:13,padding:32,textAlign:'center'}}>Añade sentencias para usar esta función.</div>;
+  return <div style={{display:'flex',height:'100%',overflow:'hidden'}}>
+    <div style={{width:220,flexShrink:0,borderRight:'1px solid #e0dbd0',overflowY:'auto',padding:10}}>
+      <p style={{fontSize:10,fontWeight:700,color:'#888',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:8}}>Selecciona para comparar ({selArr.length})</p>
+      {sentencias.map(s=>{
+        const on=sel.has(s.id);
+        return <div key={s.id} onClick={()=>toggle(s.id)} style={{display:'flex',gap:8,padding:'7px 8px',borderRadius:7,cursor:'pointer',border:`1.5px solid ${on?'#1a3a6e':'#e0dbd0'}`,background:on?'#1a3a6e0d':'transparent',marginBottom:5}}>
+          <div style={{width:14,height:14,borderRadius:3,border:`2px solid ${on?'#1a3a6e':'#ccc'}`,background:on?'#1a3a6e':'#fff',flexShrink:0,marginTop:1,display:'flex',alignItems:'center',justifyContent:'center'}}>
+            {on&&<span style={{color:'#fff',fontSize:8}}>✓</span>}
+          </div>
+          <span style={{fontSize:11,color:'#333',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{s.nombre}</span>
+        </div>;
+      })}
+    </div>
+    <div style={{flex:1,overflowY:'auto',padding:16}}>
+      {selArr.length<2&&<p style={{color:'#aaa',fontSize:13,textAlign:'center',marginTop:40}}>Selecciona al menos 2 sentencias</p>}
+      {selArr.length>=2&&<>
+        <div style={{display:'flex',gap:10,marginBottom:12}}>
+          <input value={criterio} onChange={e=>setCriterio(e.target.value)} placeholder="Criterio concreto (opcional)" style={{flex:1,padding:'9px 14px',borderRadius:8,border:'1.5px solid #d4cfc5',fontSize:13}}/>
+          <button onClick={comparar} disabled={loading} style={btnPri}>{loading?'Comparando…':`Comparar (${selArr.length})`}</button>
+        </div>
+        {loading&&<div style={{textAlign:'center',padding:20}}><Spinner color="#1a3a6e"/></div>}
+        {resultado&&<pre style={{fontSize:13,lineHeight:1.75,whiteSpace:'pre-wrap',fontFamily:'inherit',color:'#1a1a1a',background:'#f0ece3',borderRadius:10,padding:16}}>{resultado}</pre>}
+      </>}
+    </div>
+  </div>;
+}
+
+/* ── styles ── */
+const lbl={display:'block',fontSize:11,fontWeight:700,color:'#666',marginBottom:5,textTransform:'uppercase',letterSpacing:'.05em'};
+const inp={width:'100%',padding:'9px 12px',borderRadius:8,border:'1.5px solid #d4cfc5',fontSize:13,marginBottom:14,background:'#fff'};
+const btnPri={padding:'9px 20px',borderRadius:8,background:'linear-gradient(135deg,#0d2145,#2952a3)',color:'#fff',border:'none',cursor:'pointer',fontSize:13,fontWeight:600,display:'inline-flex',alignItems:'center',gap:6};
+const btnSec={padding:'9px 20px',borderRadius:8,background:'#fff',color:'#1a3a6e',border:'1.5px solid #1a3a6e',cursor:'pointer',fontSize:13,fontWeight:600};
+
+const TABS=[{id:'consulta',label:'💬 Consulta'},{id:'caso',label:'🔍 Caso'},{id:'comparar',label:'⚖️ Comparar'}];
+
+/* ── main app ── */
+function App(){
+  const [materias,setMaterias]=useState(()=>LS.get('materias',DEFAULT_MATERIAS));
+  const [sentencias,setSentencias]=useState([]);
+  const [filtro,setFiltro]=useState('todas');
+  const [busqueda,setBusqueda]=useState('');
+  const [activeTab,setActiveTab]=useState('consulta');
+  const [modal,setModal]=useState(null);
+  const [fichaAbierta,setFichaAbierta]=useState(null);
+  const [apiKeyOk,setApiKeyOk]=useState(()=>!!localStorage.getItem('anthropic_key'));
+  const [installPrompt,setInstallPrompt]=useState(null);
+
+  useEffect(()=>{idbGetAll().then(setSentencias).catch(console.error);},[]);
+  useEffect(()=>{window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();setInstallPrompt(e);});},[]);
+  window.addEventListener('dragover',e=>e.preventDefault());
+  window.addEventListener('drop',e=>e.preventDefault());
+
+  function saveMaterias(m){setMaterias(m);LS.set('materias',m);}
+  async function deleteSentencia(id){await idbDelete(id);setSentencias(p=>p.filter(s=>s.id!==id));}
+
+  const filtradas=sentencias
+    .filter(s=>filtro==='todas'||s.materiaId===filtro)
+    .filter(s=>!busqueda||s.nombre.toLowerCase().includes(busqueda.toLowerCase())||(s.ficha?.palabrasClave||'').toLowerCase().includes(busqueda.toLowerCase())||(s.ficha?.objeto||'').toLowerCase().includes(busqueda.toLowerCase()));
+
+  const materia=id=>materias.find(m=>m.id===id);
+  const materiaActiva=filtro!=='todas'?materia(filtro):null;
+
+  return <div style={{display:'flex',flexDirection:'column',height:'100dvh',overflow:'hidden',fontFamily:'Georgia,serif'}}>
+    {/* header */}
+    <div style={{background:'linear-gradient(135deg,#0a1a38,#1a3a6e)',padding:'12px 16px',display:'flex',alignItems:'center',gap:12,flexShrink:0}}>
+      <div style={{flex:1}}>
+        <h1 style={{color:'#fff',fontSize:16,fontWeight:700,margin:0}}>Jurisprudencia</h1>
+        <p style={{color:'#8aaccc',fontSize:10,margin:0,textTransform:'uppercase',letterSpacing:'.07em'}}>Del Río Miera Abogados</p>
+      </div>
+      <span style={{background:'#c9aa71',color:'#0d2145',borderRadius:12,padding:'2px 10px',fontSize:11,fontWeight:700}}>{sentencias.length} sentencias</span>
+      {installPrompt&&<button onClick={()=>installPrompt.prompt()} style={{padding:'6px 12px',borderRadius:8,background:'#c9aa71',border:'none',cursor:'pointer',fontSize:12,fontWeight:700,color:'#0d2145'}}>📲 Instalar</button>}
+      <button onClick={()=>{localStorage.removeItem('anthropic_key');setApiKeyOk(false);}} title="Cambiar clave API" style={{background:'none',border:'none',color:'#9db3d4',cursor:'pointer',fontSize:16,padding:'0 2px'}}>🔑</button>
+    </div>
+
+    {!apiKeyOk ? <ApiKeySetup onSave={()=>setApiKeyOk(true)}/> :
+    <div style={{display:'flex',flex:1,overflow:'hidden'}}>
+      {/* sidebar */}
+      <div style={{width:220,flexShrink:0,background:'#e8e3d8',borderRight:'1px solid #d4cfc0',display:'flex',flexDirection:'column',overflow:'hidden'}}>
+        {/* search */}
+        <div style={{padding:'10px 10px 6px',borderBottom:'1px solid #d4cfc0'}}>
+          <input value={busqueda} onChange={e=>setBusqueda(e.target.value)} placeholder="🔎 Buscar…"
+            style={{width:'100%',padding:'7px 10px',borderRadius:8,border:'1.5px solid #d4cfc5',fontSize:12,background:'#fff'}}/>
+        </div>
+        {/* materias */}
+        <div style={{padding:'8px 10px',borderBottom:'1px solid #d4cfc0'}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:6}}>
+            <span style={{fontSize:10,fontWeight:700,color:'#666',textTransform:'uppercase',letterSpacing:'.06em'}}>Materias</span>
+            <button onClick={()=>setModal('materias')} style={{fontSize:10,color:'#1a3a6e',background:'none',border:'none',cursor:'pointer',fontWeight:700}}>✏️</button>
+          </div>
+          <button onClick={()=>setFiltro('todas')} style={{width:'100%',textAlign:'left',padding:'6px 8px',borderRadius:6,border:'none',cursor:'pointer',background:filtro==='todas'?'#1a3a6e':'transparent',color:filtro==='todas'?'#fff':'#444',fontSize:12,fontWeight:filtro==='todas'?700:400,marginBottom:3}}>
+            📚 Todas ({sentencias.length})
+          </button>
+          {materias.map(m=>{
+            const cnt=sentencias.filter(s=>s.materiaId===m.id).length;
+            const act=filtro===m.id;
+            return <button key={m.id} onClick={()=>setFiltro(m.id)} style={{width:'100%',textAlign:'left',padding:'6px 8px',borderRadius:6,border:'none',cursor:'pointer',background:act?m.color+'22':'transparent',color:act?m.color:'#444',fontSize:12,fontWeight:act?700:400,display:'flex',alignItems:'center',gap:6,marginBottom:3}}>
+              <span style={{width:8,height:8,borderRadius:'50%',background:m.color,flexShrink:0}}/>
+              <span style={{flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{m.nombre}</span>
+              <span style={{fontSize:10,color:'#aaa'}}>{cnt}</span>
+            </button>;
+          })}
+        </div>
+        {/* sentence list */}
+        <div style={{flex:1,overflowY:'auto',padding:'6px 10px'}}>
+          <p style={{fontSize:10,fontWeight:700,color:'#888',textTransform:'uppercase',letterSpacing:'.06em',marginBottom:6}}>{filtradas.length} resultado{filtradas.length!==1?'s':''}</p>
+          {filtradas.map(s=>{
+            const m=materia(s.materiaId);
+            const indexada=!!s.ficha?.tribunal;
+            return <div key={s.id} onClick={()=>setFichaAbierta(s)} style={{padding:'8px 10px',borderRadius:8,cursor:'pointer',border:'1.5px solid #e0dbd0',background:'#faf9f5',marginBottom:5,transition:'border .1s'}}
+              onMouseEnter={e=>e.currentTarget.style.borderColor=m?.color||'#1a3a6e'}
+              onMouseLeave={e=>e.currentTarget.style.borderColor='#e0dbd0'}>
+              <div style={{display:'flex',alignItems:'flex-start',gap:6}}>
+                <span style={{fontSize:14,flexShrink:0}}>{indexada?'📄':'⏳'}</span>
+                <div style={{minWidth:0}}>
+                  <p style={{margin:0,fontSize:11.5,fontWeight:600,color:'#1a1a1a',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{s.nombre}</p>
+                  {m&&<span style={{fontSize:10,color:m.color}}>{m.nombre}</span>}
+                  {s.ficha?.fecha&&<span style={{fontSize:10,color:'#aaa',marginLeft:6}}>{s.ficha.fecha}</span>}
+                </div>
+              </div>
+            </div>;
+          })}
+          {filtradas.length===0&&<p style={{fontSize:11,color:'#aaa',textAlign:'center',marginTop:20}}>Sin resultados</p>}
+        </div>
+        {/* add button */}
+        <div style={{padding:'10px',borderTop:'1px solid #d4cfc0'}}>
+          <button onClick={()=>setModal('indexar')} style={{...btnPri,width:'100%',justifyContent:'center',background:`linear-gradient(135deg,${materiaActiva?.color||'#0d2145'},${materiaActiva?.color||'#2952a3'})`}}>
+            📥 Añadir sentencias
+          </button>
+        </div>
+      </div>
+
+      {/* main */}
+      <div style={{flex:1,display:'flex',flexDirection:'column',overflow:'hidden',background:'#faf9f5'}}>
+        <div style={{display:'flex',borderBottom:'1px solid #e0dbd0',background:'#f0ece3',padding:'0 8px',flexShrink:0}}>
+          {TABS.map(t=><button key={t.id} onClick={()=>setActiveTab(t.id)} style={{padding:'10px 16px',background:'none',border:'none',borderBottom:activeTab===t.id?'2.5px solid #1a3a6e':'2.5px solid transparent',color:activeTab===t.id?'#1a3a6e':'#888',fontWeight:activeTab===t.id?700:400,cursor:'pointer',fontSize:13,fontFamily:'inherit',whiteSpace:'nowrap'}}>
+            {t.label}
+          </button>)}
+        </div>
+        <div style={{flex:1,overflow:'hidden',display:'flex',flexDirection:'column'}}>
+          {activeTab==='consulta'&&<TabConsulta sentencias={filtradas}/>}
+          {activeTab==='caso'&&<TabCaso sentencias={filtradas}/>}
+          {activeTab==='comparar'&&<TabComparar sentencias={filtradas}/>}
+        </div>
+      </div>
+    </div>}
+
+    {modal==='indexar'&&<ModalIndexar materias={materias} onClose={()=>{setModal(null);idbGetAll().then(setSentencias).catch(console.error);}} onDone={items=>{setSentencias(p=>[...p,...items]);}}/>}
+    {modal==='materias'&&<ModalMaterias materias={materias} onClose={()=>setModal(null)} onChange={saveMaterias}/>}
+    {fichaAbierta&&<FichaSentencia s={fichaAbierta} materia={materia(fichaAbierta.materiaId)} onClose={()=>setFichaAbierta(null)} onDelete={id=>{deleteSentencia(id);setFichaAbierta(null);}}/>}
+  </div>;
+}
+
+window.addEventListener('dragover',e=>e.preventDefault());
+window.addEventListener('drop',e=>e.preventDefault());
+const root=ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App/>);
+</script>
+<script>
+if('serviceWorker' in navigator){
+  window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(console.error));
+}
+</script>
+</body>
+</html>
